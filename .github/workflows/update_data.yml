@@ -1,22 +1,106 @@
-name: Update Data
+name: Update BAJUS Live Data
 
 on:
   schedule:
-    - cron: '0 * * * * *'
+    - cron: '0 * * * *' # Runs hourly (5-field UTC cron)
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Commit changes
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
+
+      - name: Fetch BAJUS gold &amp; silver rates (with news fallback)
+        run: |
+          python3 - &lt;&lt;'EOF'
+          import json, re
+          from datetime import datetime, timezone, timedelta
+          import requests
+          from bs4 import BeautifulSoup
+
+          HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; BajusDataBot/1.0)"}
+          BAJUS_URL = "https://www.bajus.org/gold-price"
+          FALLBACK_SOURCES = [
+              ("The Daily Star", "https://www.thedailystar.net/business/economy/news"),
+              ("The Business Standard", "https://www.tbsnews.net/bangladesh"),
+              ("Prothom Alo", "https://en.prothomalo.com/business/local"),
+          ]
+
+          def parse_bajus():
+              r = requests.get(BAJUS_URL, headers=HEADERS, timeout=20)
+              r.raise_for_status()
+              soup = BeautifulSoup(r.text, "html.parser")
+              rates = {"gold": {}, "silver": {}}
+              for row in soup.select("table tr"):
+                  cols = [c.get_text(" ", strip=True) for c in row.select("th, td")]
+                  if len(cols) &gt;= 3:
+                      label = cols[0].lower()
+                      price = cols[-1]
+                      if "gold" in label:
+                          rates["gold"][cols[0]] = price
+                      elif "silver" in label:
+                          rates["silver"][cols[0]] = price
+              if not rates["gold"]:
+                  raise ValueError("No gold rate rows parsed from BAJUS")
+              return {"source": "BAJUS Official", "source_url": BAJUS_URL, "rates": rates}
+
+          def parse_fallback():
+              for name, url in FALLBACK_SOURCES:
+                  try:
+                      r = requests.get(url, headers=HEADERS, timeout=15)
+                      r.raise_for_status()
+                      text = BeautifulSoup(r.text, "html.parser").get_text(" ", strip=True)
+                      match = re.search(r"(?:22-carat gold|gold price).*?(?:Tk\s?[\d,]+)", text, re.I)
+                      if match:
+                          return {
+                              "source": f"{name} (fallback)",
+                              "source_url": url,
+                              "excerpt": match.group(0)[:200],
+                              "rates": {},
+                          }
+                  except Exception:
+                      continue
+              raise RuntimeError("All BAJUS and fallback news sources failed")
+
+          try:
+              payload = parse_bajus()
+          except Exception as e:
+              print(f"Primary source failed: {e}; trying news fallbacks...")
+              payload = parse_fallback()
+
+          bdt = timezone(timedelta(hours=6))
+          now = datetime.now(bdt)
+          payload["updated_at_bdt"] = now.isoformat()
+          payload["updated_at_utc"] = now.astimezone(timezone.utc).isoformat()
+
+          with open("data.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, ensure_ascii=False)
+          print(f"Wrote data.json from {payload['source']}")
+          EOF
+
+      - name: Commit and push changes
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-          git add .
-          git commit -m "Update data"
-          git push
+          git add data.json
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update BAJUS gold &amp; silver data"
+            git push
+          fi
+
 
